@@ -1,8 +1,14 @@
 <launch>
     <param name="use_sim_time" value="false" />
+<<<<<<< HEAD
 
     <!--<arg name="map" default="/home/dllm/maps/myhome3/myhome.yaml" />
     <node name="map_server" pkg="map_server" type="map_server" args="$(arg map)"/>-->
+=======
+    <!-- <node pkg="amcl" type="amcl" name="amcl"/> -->
+    <arg name="map" default="/home/dllm/maps/myhome3/myhome.yaml" />
+    <node name="map_server" pkg="map_server" type="map_server" args="$(arg map)"/>
+>>>>>>> 602943cb5b6c29b265066d121680f24b35ee97c1
 
     <node pkg="jie_ware" type="lidar_loc" name="lidar_loc" >
         <param name="base_frame" value="base_link" />

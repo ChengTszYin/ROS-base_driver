@@ -173,7 +173,7 @@ public:
         imu_msgs.angular_velocity.y = recvmsg->gyro_y;
         imu_msgs.angular_velocity.z = recvmsg->gyro_z;
         imu_msgs.header.stamp = ros::Time::now();
-        imu_pub.publish(imu_msgs);
+        //imu_pub.publish(imu_msgs);
     }
 
     void distancePublish(recvMessage* recvmsg) {
