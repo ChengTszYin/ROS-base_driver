@@ -25,11 +25,11 @@ int l_rpm = 0;
 int r_rpm = 0;
 string port = "/dev/ttyUSB0";
 double fakewheelDia = 0.1007;
-double fakewheelBase = 0.240;
-double fakeTrack = 0.280;
+double fakewheelBase = 0.430;
+double fakeTrack = 0.450;
 double wheelDia = 0.01007 / 2;
-double wheelBase = 0.240;
-double Track = 0.280;
+double wheelBase = 0.430;
+double Track = 0.450;
 double speed_id_1 = 0.0;
 double speed_id_2 = 0.0;
 double speed_id_3 = 0.0;
@@ -61,13 +61,13 @@ struct Hostmessage {
 
 
 struct recvMessage {
-    m_wheel rm[6];
-    int16_t acc_x;
-    int16_t acc_y;
-    int16_t acc_z;
-    int16_t gyro_x;
-    int16_t gyro_y;
-    int16_t gyro_z;
+    m_wheel rm[6] = {0};
+    int16_t acc_x = {0};
+    int16_t acc_y = {0};
+    int16_t acc_z = {0};
+    int16_t gyro_x = {0};
+    int16_t gyro_y = {0};
+    int16_t gyro_z = {0};
     int16_t Q0;
     int16_t Q1;
     int16_t Q2;
@@ -257,6 +257,13 @@ void handle_speed(const recvMessage& recv, tf::TransformBroadcaster& broadcaster
     speed_id_5 = recv.rm[4].speed;
     speed_id_6 = recv.rm[5].speed;
 
+    if (abs(speed_id_1) > 5000 || abs(speed_id_2) > 5000 || 
+        abs(speed_id_3) > 5000 || abs(speed_id_4) > 5000 || 
+        abs(speed_id_5) > 5000 || abs(speed_id_6) > 5000) {
+        ROS_WARN("Rejecting suspicious RPM values: %d %d %d %d %d %d", 
+                (int)speed_id_1, (int)speed_id_2, (int)speed_id_3, (int)speed_id_4, (int)speed_id_5, (int)speed_id_6);
+        return;  // skip odometry this cycle
+    }
     // ==================== ADD THIS LINE ====================
     ROS_INFO("Received Motor Vel (RPM): %d %d %d %d %d %d", 
              (int)speed_id_1, (int)speed_id_2, (int)speed_id_3, 
@@ -274,8 +281,8 @@ void handle_speed(const recvMessage& recv, tf::TransformBroadcaster& broadcaster
     double dth = ((speed_act_right - speed_act_left) * dt) / Track;
     double linear_scale_positive = 1.0;
     double linear_scale_negative = 1.0;
-    double angular_scale_positive = 1.0;
-    double angular_scale_negative = 1.0;
+    double angular_scale_positive = 0.8;
+    double angular_scale_negative = 0.8;
 
     if (dth > 0) dth *= angular_scale_positive;
     if (dth < 0) dth *= angular_scale_negative;
@@ -375,11 +382,11 @@ int main(int argc, char** argv) {
     // Load parameters
     n.getParam("ser_port", port);
     n.param<double>("fakewheelDia", fakewheelDia, 0.1007/2);
-    n.param<double>("fakewheelBase", fakewheelBase, 0.240);
-    n.param<double>("fakeTrack", fakeTrack, 0.280);
+    n.param<double>("fakewheelBase", fakewheelBase, 0.430);
+    n.param<double>("fakeTrack", fakeTrack, 0.450);
     n.param<double>("wheelDia", wheelDia, 0.01007 / 2);
-    n.param<double>("wheelBase", wheelBase, 0.240);
-    n.param<double>("Track", Track, 0.280);
+    n.param<double>("wheelBase", wheelBase, 0.430);
+    n.param<double>("Track", Track, 0.450);
     wheel_cir = (wheelDia * M_PI) / 60;
 
     // Initialize serial and publishers
@@ -388,7 +395,7 @@ int main(int argc, char** argv) {
     ros::Subscriber cmd_sub = n.subscribe("cmd_vel", 1000, cmd_handle);
 
     std::string data, result;
-    ros::Rate loop_rate(100);
+    ros::Rate loop_rate(140);
     ros::Time last_publish_time = ros::Time::now();
     
     while (ros::ok()) {
@@ -414,7 +421,7 @@ int main(int argc, char** argv) {
         hostmsg.hm[5].speed = -r_rpm;
         // ROS_INFO("l_rpm: %.0f  r_rpm: %.0f", l_rpm, r_rpm);
         serial.putSpeed(&hostmsg);
-        if (checksum(bufferArray, 48)) {
+        if (checksum(bufferArray, 48) && bufferArray[0] == 0xAA) {
             serial.readSpeed(&recv, bufferArray);
             handle_speed(recv, broadcaster, serial.odom_pub, LOOPTIME);
         }
