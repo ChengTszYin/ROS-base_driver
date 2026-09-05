@@ -16,19 +16,14 @@ def generate_launch_description():
     lidar_port_arg = DeclareLaunchArgument(
         'lidar_port',
         default_value='/dev/ttyUSB1',
-        description='Serial port of the YDLidar'
-    )
-
-    lidar_params_file_arg = DeclareLaunchArgument(
-        'params_file',
-        default_value=os.path.join(
-            get_package_share_directory('ydlidar_ros2_driver'),
-            'params',
-            'ydlidar_x3.yaml'
-        ),
-        description='Path to YDLidar parameters file'
+        description='Serial port of the Rplidar'
     )
     
+    lidar_inverted = DeclareLaunchArgument(
+        'inverted',
+        default_value='false',
+        description='Invert the laser scan'
+    )
 
     # ---------- Node ----------
     robot_interface_node = Node(
@@ -47,17 +42,18 @@ def generate_launch_description():
     )
 
     lidar_node = Node(
-        package='ydlidar_ros2_driver',
-        executable='ydlidar_ros2_driver_node',
-        name='ydlidar_ros2_driver_node',
-        output='screen',
-        emulate_tty=True,
-        parameters=[
-            LaunchConfiguration('params_file'),   # load the YAML first
-            {
-                'port': LaunchConfiguration('lidar_port')  # override only the port
-            }
-        ],
+        package='sllidar_ros2',
+            executable='sllidar_node',
+            name='sllidar_node',
+            output='screen',
+            parameters=[{'channel_type':'serial',
+                         'serial_port': LaunchConfiguration('lidar_port'), 
+                         'serial_baudrate': 460800, 
+                         'frame_id': 'laser',
+                         'inverted': LaunchConfiguration('inverted'), 
+                         'angle_compensate': True, 
+                         'scan_mode': 'Standard',
+                         }],
     )
 
     lidar_tf_node = Node(
@@ -70,7 +66,7 @@ def generate_launch_description():
     return LaunchDescription([
         driver_port_arg,
         lidar_port_arg,
-        lidar_params_file_arg,
+        lidar_inverted,
         robot_interface_node,
         lidar_node,
         lidar_tf_node,

@@ -11,7 +11,7 @@ def generate_launch_description():
 
     map_yaml_arg = DeclareLaunchArgument(
         'map',
-        default_value='/home/dklm/maps/my_home.yaml',
+        default_value='/home/dllm/ros2_ws/maps/map01.yaml',
         description='Full path to the map yaml file'
     )
 
