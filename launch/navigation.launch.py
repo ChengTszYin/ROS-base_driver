@@ -11,7 +11,7 @@ def generate_launch_description():
 
     map_yaml_arg = DeclareLaunchArgument(
         'map',
-        default_value='/home/dllm/ros2_ws/maps/map01.yaml',
+        default_value='/home/dllm/ros2_ws/maps/map02/map02.yaml',
         description='Full path to the map yaml file'
     )
 
@@ -21,7 +21,8 @@ def generate_launch_description():
         name='map_server',
         output='screen',
         parameters=[{
-            'yaml_filename': LaunchConfiguration('map')
+            'yaml_filename': LaunchConfiguration('map'),
+            'use_sim_time': False,
         }]
     )
 
@@ -31,6 +32,17 @@ def generate_launch_description():
         name='map_to_odom',
         arguments=['0', '0', '0', '0', '0', '0', 'map', 'odom']
     )
+
+    # lifecycle = Node(
+    #     package='nav2_lifecycle_manager',
+    #     executable='lifecycle_manager',
+    #     name='lifecycle_manager_map',
+    #     output='screen',
+    #     parameters=[{
+    #         'autostart': True,
+    #         'node_names': ['map_server'],
+    #     }],
+    # )
 
     robot_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(

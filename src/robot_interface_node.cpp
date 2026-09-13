@@ -55,10 +55,11 @@ public:
         this->declare_parameter<std::string>("ser_port", "/dev/ttyUSB0");
         this->declare_parameter<int>("baud_rate", 115200);
         this->declare_parameter<double>("fakewheelDia", 0.1007);
-        this->declare_parameter<double>("fakeTrack", 0.280);
+        this->declare_parameter<double>("fakeTrack", 0.420);
         this->declare_parameter<double>("wheelDia", 0.1007);   // fixed reasonable value
-        this->declare_parameter<double>("Track", 0.280);
+        this->declare_parameter<double>("Track", 0.420);
         this->declare_parameter<double>("loop_hz", 100.0);
+        this->declare_parameter<double>("odom_linear_scale", 1.0137);
 
         port_         = this->get_parameter("ser_port").as_string();
         baud_         = this->get_parameter("baud_rate").as_int();
@@ -67,6 +68,7 @@ public:
         wheelDia_     = this->get_parameter("wheelDia").as_double();
         Track_        = this->get_parameter("Track").as_double();
         double loop_hz = this->get_parameter("loop_hz").as_double();
+        odom_linear_scale = this->get_parameter("odom_linear_scale").as_double();
 
         wheel_cir_ = (wheelDia_ * M_PI) / 60.0;   // rpm → m/s
 
@@ -305,8 +307,8 @@ private:
         double dx = std::cos(dth) * dxy;
         double dy = std::sin(dth) * dxy;
 
-        x_pos_ += (std::cos(theta_) * dx - std::sin(theta_) * dy);
-        y_pos_ += (std::sin(theta_) * dx + std::cos(theta_) * dy);
+        x_pos_ += (std::cos(theta_) * dx - std::sin(theta_) * dy) * odom_linear_scale;
+        y_pos_ += (std::sin(theta_) * dx + std::cos(theta_) * dy) * odom_linear_scale;
         theta_ += dth;
         theta_ = std::atan2(std::sin(theta_), std::cos(theta_));
 
@@ -342,7 +344,7 @@ private:
     std::string port_;
     int baud_;
 
-    double fakewheelDia_, fakeTrack_, wheelDia_, Track_, wheel_cir_;
+    double fakewheelDia_, fakeTrack_, wheelDia_, Track_, wheel_cir_, odom_linear_scale;
     int16_t l_rpm_ = 0, r_rpm_ = 0;
 
     double x_pos_ = 0.0, y_pos_ = 0.0, theta_ = 0.0;
