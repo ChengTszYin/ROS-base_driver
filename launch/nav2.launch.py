@@ -13,7 +13,7 @@ def generate_launch_description():
     # ====================== Arguments ======================
     map_arg = DeclareLaunchArgument(
         'map',
-        default_value='/home/dklm/maps/my_home.yaml',
+        default_value='/home/dllm/maps/map02/map02.yaml',
         description='Full path to the map yaml file'
     )
 
