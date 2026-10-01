@@ -1,9 +1,11 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.launch_description_sources import FrontendLaunchDescriptionSource
 from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
 
 def generate_launch_description():
     # ---------- Launch arguments ----------
@@ -30,7 +32,7 @@ def generate_launch_description():
         package='robot_interface',          # <-- change to your actual package name
         executable='robot_interface_node',  # <-- must match the name in CMakeLists.txt
         name='robot_interface_node',
-        output='screen',
+        # output='screen',
         parameters=[{
             'ser_port': LaunchConfiguration('ser_port'),
         }],

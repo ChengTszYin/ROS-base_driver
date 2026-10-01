@@ -9,9 +9,16 @@ from ament_index_python.packages import get_package_share_directory
 
 def generate_launch_description():
 
+    robot_hardware = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(get_package_share_directory('robot_interface'), 'launch', 'r1_hardware.launch.py')
+        )
+    )
+
     map_yaml_arg = DeclareLaunchArgument(
         'map',
-        default_value='/home/dllm/ros2_ws/maps/map02/map02.yaml',
+        # default_value='/home/dllm/ros2_ws/maps/map02/map02.yaml',
+        default_value='',
         description='Full path to the map yaml file'
     )
 
@@ -23,7 +30,16 @@ def generate_launch_description():
         parameters=[{
             'yaml_filename': LaunchConfiguration('map'),
             'use_sim_time': False,
+            'topic_name': 'map',
+            'frame_id': 'map',
         }]
+    )
+
+    map_locate = Node(
+        package='map_locator',
+        executable='realtime_memory_node',
+        name='realtime_memory_node',
+        output='screen'
     )
 
     map_tf_node = Node(
@@ -33,16 +49,16 @@ def generate_launch_description():
         arguments=['0', '0', '0', '0', '0', '0', 'map', 'odom']
     )
 
-    # lifecycle = Node(
-    #     package='nav2_lifecycle_manager',
-    #     executable='lifecycle_manager',
-    #     name='lifecycle_manager_map',
-    #     output='screen',
-    #     parameters=[{
-    #         'autostart': True,
-    #         'node_names': ['map_server'],
-    #     }],
-    # )
+    lifecycle = Node(
+        package='nav2_lifecycle_manager',
+        executable='lifecycle_manager',
+        name='lifecycle_manager_map',
+        output='screen',
+        parameters=[{
+            'autostart': True,
+            'node_names': ['map_server'],
+        }],
+    )
 
     robot_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
@@ -54,9 +70,25 @@ def generate_launch_description():
         )
     )
 
+    rosbridge = IncludeLaunchDescription(
+        FrontendLaunchDescriptionSource([
+            PathJoinSubstitution([
+                FindPackageShare('rosbridge_server'),
+                'launch',
+                'rosbridge_websocket_launch.xml',
+            ])
+        ]),
+        launch_arguments={
+            'port': '9091',
+        }.items(),
+    )
+
     return LaunchDescription([
+        robot_hardware,
         map_yaml_arg,
         map_server_node,
+        map_locate,
         map_tf_node,
-        robot_launch
+        robot_launch,
+        rosbridge
     ])
