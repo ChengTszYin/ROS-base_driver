@@ -51,15 +51,15 @@ class RobotInterfaceNode : public rclcpp::Node
 public:
     RobotInterfaceNode() : Node("robot_interface_node")
     {
-        // ---------- Parameters (same defaults as ROS1) ----------
+        // ---------- Parameters (matched to working ROS1 defaults) ----------
         this->declare_parameter<std::string>("ser_port", "/dev/ttyUSB0");
         this->declare_parameter<int>("baud_rate", 115200);
-        this->declare_parameter<double>("fakewheelDia", 0.1007);
-        this->declare_parameter<double>("fakeTrack", 0.420);
-        this->declare_parameter<double>("wheelDia", 0.1007);   // fixed reasonable value
-        this->declare_parameter<double>("Track", 0.420);
+        this->declare_parameter<double>("fakewheelDia", 0.1007 / 2.0);
+        this->declare_parameter<double>("fakeTrack", 0.280);
+        this->declare_parameter<double>("wheelDia", 0.01007 / 2.0);
+        this->declare_parameter<double>("Track", 0.280);
         this->declare_parameter<double>("loop_hz", 100.0);
-        this->declare_parameter<double>("odom_linear_scale", 1.0137);
+        this->declare_parameter<double>("odom_linear_scale", 1.0);
 
         port_         = this->get_parameter("ser_port").as_string();
         baud_         = this->get_parameter("baud_rate").as_int();
@@ -76,7 +76,7 @@ public:
         try {
             ser_.setPort(port_);
             ser_.setBaudrate(baud_);
-            serial::Timeout to = serial::Timeout::simpleTimeout(50);
+            serial::Timeout to = serial::Timeout::simpleTimeout(1000);  // match ROS1
             ser_.setTimeout(to);
             ser_.open();
             RCLCPP_INFO(this->get_logger(), "Serial opened on %s @ %d", port_.c_str(), baud_);
@@ -129,7 +129,7 @@ private:
 
     void timerCallback()
     {
-        // 1. Send speed command every cycle (same as ROS1)
+        // 1. Send speed command every cycle
         Hostmessage host;
         host.Hleftspeed  = l_rpm_;
         host.Lleftspeed  = l_rpm_;
@@ -142,11 +142,16 @@ private:
         if (available > 0) {
             std::string result = ser_.read(available);
 
-            // Process every complete 42-byte packet we can find
+            // Process every complete 42-byte packet that passes checksum
             for (size_t i = 0; i + 42 <= result.size(); i += 42) {
                 uint8_t buffer[42];
                 for (size_t j = 0; j < 42; ++j) {
                     buffer[j] = static_cast<uint8_t>(result[i + j]);
+                }
+
+                // Only accept packets with valid checksum (same as ROS1)
+                if (checksum(buffer, 42) == 0) {
+                    continue;
                 }
 
                 RecvMessage recv;
@@ -197,7 +202,6 @@ private:
 
     void parsePacket(const uint8_t *buf, RecvMessage &msg)
     {
-        // Exactly the same as ROS1 readSpeed()
         msg.HleftID     = buf[1];
         msg.Hleftspeed  = static_cast<int16_t>((buf[2] << 8) | (buf[3] & 0xFF));
         msg.HrightID    = buf[4] & 0xFF;
@@ -207,7 +211,6 @@ private:
         msg.LrightID    = buf[10] & 0xFF;
         msg.Lrightspeed = static_cast<int16_t>((buf[11] << 8) | (buf[12] & 0xFF));
 
-        // Keep the same (buggy) style as original ROS1 for the rest
         msg.acc_x  = static_cast<int16_t>(((buf[13] << 8) & 0xFF) | (buf[14] & 0xFF));
         msg.acc_y  = static_cast<int16_t>(((buf[15] << 8) & 0xFF) | (buf[16] & 0xFF));
         msg.acc_z  = static_cast<int16_t>(((buf[17] << 8) & 0xFF) | (buf[18] & 0xFF));
@@ -295,14 +298,15 @@ private:
             "Converted: left=%.4f  right=%.4f  wheel_cir=%.6f",
             speed_act_left, speed_act_right, wheel_cir_);
 
-        static rclcpp::Time last_time = this -> get_clock() -> now();
-        rclcpp::Time current_time = this -> get_clock() -> now();
-       
+        static rclcpp::Time last_time = this->get_clock()->now();
+        rclcpp::Time current_time = this->get_clock()->now();
+
         double dt = (current_time - last_time).seconds();
         last_time = current_time;
 
         double dxy = (speed_act_left + speed_act_right) * dt / 2.0;
-        double dth = ((speed_act_right - speed_act_left) * dt) / Track_ * 0.5;
+        // Match ROS1: no extra * 0.5
+        double dth = ((speed_act_right - speed_act_left) * dt) / Track_;
 
         double dx = std::cos(dth) * dxy;
         double dy = std::sin(dth) * dxy;

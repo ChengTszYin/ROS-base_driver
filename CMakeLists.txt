@@ -18,7 +18,21 @@ find_package(serial REQUIRED)
 
 add_executable(robot_interface_node src/robot_interface_node.cpp)
 
+add_executable(robot_interface_node_r2 src/robot_interface_node_r2.cpp)
+
+
 ament_target_dependencies(robot_interface_node
+  rclcpp
+  geometry_msgs
+  sensor_msgs
+  nav_msgs
+  std_msgs
+  tf2_ros
+  tf2_geometry_msgs
+  serial
+)
+
+ament_target_dependencies(robot_interface_node_r2
   rclcpp
   geometry_msgs
   sensor_msgs
@@ -31,6 +45,11 @@ ament_target_dependencies(robot_interface_node
 
 install(TARGETS
   robot_interface_node
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(TARGETS
+  robot_interface_node_r2
   DESTINATION lib/${PROJECT_NAME}
 )
 
