@@ -29,8 +29,9 @@ ament_target_dependencies(robot_interface_node
   std_msgs
   tf2_ros
   tf2_geometry_msgs
-  serial
 )
+
+target_link_libraries(robot_interface_node serial::serial)
 
 ament_target_dependencies(robot_interface_node_r2
   rclcpp
@@ -40,8 +41,9 @@ ament_target_dependencies(robot_interface_node_r2
   std_msgs
   tf2_ros
   tf2_geometry_msgs
-  serial
 )
+
+target_link_libraries(robot_interface_node_r2 serial::serial)
 
 install(TARGETS
   robot_interface_node

@@ -12,6 +12,7 @@
 #include <serial/serial.h>
 #include <string>
 #include <vector>
+#include <cstring>
 #include <cmath>
 #include <memory>
 
@@ -137,29 +138,44 @@ private:
         host.Lrightspeed = -r_rpm_;
         putSpeed(host);
 
-        // 2. Read whatever is available
+        // 2. Drain whatever is available into the RX stream buffer
         size_t available = ser_.available();
         if (available > 0) {
-            std::string result = ser_.read(available);
+            rx_buf_ += ser_.read(available);
+        }
 
-            // Process every complete 42-byte packet that passes checksum
-            for (size_t i = 0; i + 42 <= result.size(); i += 42) {
-                uint8_t buffer[42];
-                for (size_t j = 0; j < 42; ++j) {
-                    buffer[j] = static_cast<uint8_t>(result[i + j]);
-                }
+        // Recover 42-byte telemetry frames. The firmware puts 0xAA in byte 0 and
+        // stores sum(bytes 0..40) in byte 41, so sync on the header and slide one
+        // byte on any mismatch instead of assuming the stream is aligned.
+        while (rx_buf_.size() >= kFrameLen) {
+            if (static_cast<uint8_t>(rx_buf_[0]) != kFrameHdr) {
+                size_t idx = rx_buf_.find(static_cast<char>(kFrameHdr), 1);
+                if (idx == std::string::npos) { rx_buf_.clear(); break; }
+                rx_buf_.erase(0, idx);
+                continue;
+            }
 
-                // Only accept packets with valid checksum (same as ROS1)
-                if (checksum(buffer, 42) == 0) {
-                    continue;
-                }
+            uint8_t buffer[kFrameLen];
+            std::memcpy(buffer, rx_buf_.data(), kFrameLen);
 
+            uint8_t crc = 0;
+            for (int i = 0; i < kFrameLen - 1; ++i) crc += buffer[i];
+
+            if (crc == buffer[kFrameLen - 1]) {
+                rx_buf_.erase(0, kFrameLen);
                 RecvMessage recv;
                 parsePacket(buffer, recv);
                 publishAll(recv);
                 updateOdometry(recv);
+                ++rx_frames_;
+            } else {
+                rx_buf_.erase(0, 1);   // false header, slide one byte
             }
         }
+        if (rx_buf_.size() > 1024) rx_buf_.clear();   // overflow guard
+
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+            "RX frames: %u, buffered bytes: %zu", rx_frames_, rx_buf_.size());
     }
 
     // -------------------- Serial helpers --------------------
@@ -168,13 +184,6 @@ private:
         uint8_t sum = 0;
         for (int i = 0; i < len; ++i) sum += data[i];
         return sum;
-    }
-
-    uint8_t checksum(const uint8_t *data, int len)
-    {
-        uint8_t crc = 0;
-        for (int i = 0; i < len; ++i) crc = (crc + data[i]) & 0xFF;
-        return crc;
     }
 
     void putSpeed(const Hostmessage &host)
@@ -211,18 +220,18 @@ private:
         msg.LrightID    = buf[10] & 0xFF;
         msg.Lrightspeed = static_cast<int16_t>((buf[11] << 8) | (buf[12] & 0xFF));
 
-        msg.acc_x  = static_cast<int16_t>(((buf[13] << 8) & 0xFF) | (buf[14] & 0xFF));
-        msg.acc_y  = static_cast<int16_t>(((buf[15] << 8) & 0xFF) | (buf[16] & 0xFF));
-        msg.acc_z  = static_cast<int16_t>(((buf[17] << 8) & 0xFF) | (buf[18] & 0xFF));
-        msg.gyro_x = static_cast<int16_t>(((buf[19] << 8) & 0xFF) | (buf[20] & 0xFF));
-        msg.gyro_y = static_cast<int16_t>(((buf[21] << 8) & 0xFF) | (buf[22] & 0xFF));
-        msg.gyro_z = static_cast<int16_t>(((buf[23] << 8) & 0xFF) | (buf[24] & 0xFF));
-        msg.Q0     = static_cast<int16_t>(((buf[25] << 8) & 0xFF) | (buf[26] & 0xFF));
-        msg.Q1     = static_cast<int16_t>(((buf[27] << 8) & 0xFF) | (buf[28] & 0xFF));
-        msg.Q2     = static_cast<int16_t>(((buf[29] << 8) & 0xFF) | (buf[30] & 0xFF));
-        msg.Q3     = static_cast<int16_t>(((buf[31] << 8) & 0xFF) | (buf[32] & 0xFF));
-        msg.sensor1 = static_cast<int16_t>(((buf[33] << 8) & 0xFF) | (buf[34] & 0xFF));
-        msg.sensor2 = static_cast<int16_t>(((buf[35] << 8) & 0xFF) | (buf[36] & 0xFF));
+        msg.acc_x  = static_cast<int16_t>((buf[13] << 8) | buf[14]);
+        msg.acc_y  = static_cast<int16_t>((buf[15] << 8) | buf[16]);
+        msg.acc_z  = static_cast<int16_t>((buf[17] << 8) | buf[18]);
+        msg.gyro_x = static_cast<int16_t>((buf[19] << 8) | buf[20]);
+        msg.gyro_y = static_cast<int16_t>((buf[21] << 8) | buf[22]);
+        msg.gyro_z = static_cast<int16_t>((buf[23] << 8) | buf[24]);
+        msg.Q0     = static_cast<int16_t>((buf[25] << 8) | buf[26]);
+        msg.Q1     = static_cast<int16_t>((buf[27] << 8) | buf[28]);
+        msg.Q2     = static_cast<int16_t>((buf[29] << 8) | buf[30]);
+        msg.Q3     = static_cast<int16_t>((buf[31] << 8) | buf[32]);
+        msg.sensor1 = static_cast<int16_t>((buf[33] << 8) | buf[34]);
+        msg.sensor2 = static_cast<int16_t>((buf[35] << 8) | buf[36]);
 
         msg.d80nk1 = buf[37];
         msg.d80nk2 = buf[38];
@@ -347,6 +356,12 @@ private:
     serial::Serial ser_;
     std::string port_;
     int baud_;
+
+    // Telemetry framing: 0xAA + 4 x (ID, speed) + IMU + sonar + bumpers + sum
+    static constexpr int     kFrameLen = 42;
+    static constexpr uint8_t kFrameHdr = 0xAA;
+    std::string rx_buf_;        // serial RX stream buffer (resyncable)
+    uint32_t rx_frames_ = 0;    // valid telemetry frames seen
 
     double fakewheelDia_, fakeTrack_, wheelDia_, Track_, wheel_cir_, odom_linear_scale;
     int16_t l_rpm_ = 0, r_rpm_ = 0;
