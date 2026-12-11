@@ -15,6 +15,7 @@
 #include <cstring>
 #include <cmath>
 #include <memory>
+#include <algorithm>   // std::max, std::abs
 
 using namespace std::chrono_literals;
 
@@ -57,10 +58,42 @@ public:
         this->declare_parameter<int>("baud_rate", 115200);
         this->declare_parameter<double>("fakewheelDia", 0.1007 / 2.0);
         this->declare_parameter<double>("fakeTrack", 0.280);
-        this->declare_parameter<double>("wheelDia", 0.01007 / 2.0);
+        // wheelDia MUST hold the same number as fakewheelDia: it is the size the
+        // rpm in cmdCallback is computed FROM, and the size odometry divides
+        // back OUT.  It used to default to 0.01007 / 2.0 - one zero too many, 10x
+        // smaller than the command side - so the drives were told to run 10x the
+        // rpm the odometry expected and every metre driven integrated as 10 cm.
+        this->declare_parameter<double>("wheelDia", 0.1007 / 2.0);
         this->declare_parameter<double>("Track", 0.280);
         this->declare_parameter<double>("loop_hz", 100.0);
         this->declare_parameter<double>("odom_linear_scale", 1.0);
+        // Skid-steer slip: the wheels of a 4-wheel skid-steer base travel further
+        // than the body does, so an in-place turn measures as too much rotation.
+        // 0.8 is the factor the ROS1 / r2 node settled on - keep it tunable.
+        this->declare_parameter<double>("turn_scale", 0.8);
+        // Open-loop odometry from cmd_vel, for the case where the drive feedback
+        // path is dead (RS-485 RO -> PA3).  Off by default: an odometry that
+        // silently invents motion is worse than one that honestly reports none.
+        this->declare_parameter<bool>("odom_from_cmd_vel", false);
+        // A telemetry frame older than this means the STM32 has stopped sending.
+        this->declare_parameter<double>("feedback_timeout", 0.5);
+        // The published base_link is rotated by this much against the heading
+        // odometry integrates (the ROS1 / r2 node hard-coded 180 deg because on
+        // this chassis base_link +x points at the robot's rear).  Set 0 if the
+        // model in RViz drives backwards - the travel direction follows it.
+        this->declare_parameter<double>("base_yaw_offset_deg", 180.0);
+        // Which wheel speed the pose integrates: "auto" (default) uses the drive
+        // rpm from the STM32 telemetry for as long as the bus answers and falls
+        // back to cmd_vel when the drives report 0 rpm while being commanded -
+        // that is the signature of a dead RS-485 return path (RO -> PA3) and it
+        // keeps RViz moving instead of freezing, while warning about it.
+        // "feedback" never invents motion; "cmd_vel" always integrates open loop.
+        this->declare_parameter<std::string>("odom_source", "auto");
+        // Command watchdog: timerCallback re-sends l_rpm_/r_rpm_ every cycle, so
+        // without this a /cmd_vel publisher that dies (or a dropped stop command)
+        // leaves the chassis driving at the last speed forever.  The ROS1 node
+        // had no such guard; every real base station does.
+        this->declare_parameter<double>("cmd_timeout", 0.5);
 
         port_         = this->get_parameter("ser_port").as_string();
         baud_         = this->get_parameter("baud_rate").as_int();
@@ -68,10 +101,39 @@ public:
         fakeTrack_    = this->get_parameter("fakeTrack").as_double();
         wheelDia_     = this->get_parameter("wheelDia").as_double();
         Track_        = this->get_parameter("Track").as_double();
-        double loop_hz = this->get_parameter("loop_hz").as_double();
+        loop_hz_      = this->get_parameter("loop_hz").as_double();
         odom_linear_scale = this->get_parameter("odom_linear_scale").as_double();
+        turn_scale_       = this->get_parameter("turn_scale").as_double();
+        odom_from_cmd_vel_ = this->get_parameter("odom_from_cmd_vel").as_bool();
+        feedback_timeout_  = this->get_parameter("feedback_timeout").as_double();
+        cmd_timeout_       = this->get_parameter("cmd_timeout").as_double();
+        if (cmd_timeout_ < 0.1) cmd_timeout_ = 0.1;
+        odom_source_       = this->get_parameter("odom_source").as_string();
+        if (odom_source_ != "auto" && odom_source_ != "feedback" && odom_source_ != "cmd_vel") {
+            RCLCPP_WARN(this->get_logger(),
+                "odom_source '%s' is not auto|feedback|cmd_vel - using auto",
+                odom_source_.c_str());
+            odom_source_ = "auto";
+        }
+        yaw_offset_rad_    = this->get_parameter("base_yaw_offset_deg").as_double() * M_PI / 180.0;
+        // base_link rotated by ~180 deg means its +x points backwards, so travel
+        // has to be integrated in the opposite direction to stay consistent.
+        body_flip_ = (std::cos(yaw_offset_rad_) < 0.0) ? -1.0 : 1.0;
 
-        wheel_cir_ = (wheelDia_ * M_PI) / 60.0;   // rpm → m/s
+        if (loop_hz_ < 1.0)            loop_hz_ = 1.0;
+        if (feedback_timeout_ < 0.1)   feedback_timeout_ = 0.1;
+        if (wheelDia_ <= 0.0)          wheelDia_ = fakewheelDia_;   // never divide by 0
+        if (Track_    <= 0.0)          Track_    = fakeTrack_;
+
+        // Metres of travel per minute of wheel rotation: rpm * wheel_cir_ = m/s.
+        wheel_cir_ = (wheelDia_ * M_PI) / 60.0;
+
+        if (std::abs(wheelDia_ - fakewheelDia_) > 1e-6) {
+            RCLCPP_WARN(this->get_logger(),
+                "wheelDia (%.5f) != fakewheelDia (%.5f): cmd_vel and odometry use "
+                "different wheel sizes, so commanded and reported speed cannot agree",
+                wheelDia_, fakewheelDia_);
+        }
 
         // ---------- Serial ----------
         try {
@@ -102,11 +164,16 @@ public:
         tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
         // ---------- Timer ----------
-        auto period = std::chrono::duration<double>(1.0 / loop_hz);
+        auto period = std::chrono::duration<double>(1.0 / loop_hz_);
         timer_ = this->create_wall_timer(
             std::chrono::duration_cast<std::chrono::milliseconds>(period),
             std::bind(&RobotInterfaceNode::timerCallback, this));
 
+        RCLCPP_INFO(this->get_logger(),
+            "geometry: cmd D=%.5f m track=%.3f | odom D=%.5f m track=%.3f "
+            "(linear_scale %.3f, turn_scale %.2f, odom_source %s)",
+            fakewheelDia_, fakeTrack_, wheelDia_, Track_, odom_linear_scale, turn_scale_,
+            odom_source_.c_str());
         RCLCPP_INFO(this->get_logger(), "robot_interface_node started");
     }
 
@@ -126,10 +193,23 @@ private:
 
         l_rpm_ = static_cast<int16_t>(std::trunc((speed_req_left  / (M_PI * fakewheelDia_)) * 60.0));
         r_rpm_ = static_cast<int16_t>(std::trunc((speed_req_right / (M_PI * fakewheelDia_)) * 60.0));
+        last_cmd_  = this->now();
+        have_cmd_  = true;
     }
 
     void timerCallback()
     {
+        // 0. Watchdog: no /cmd_vel for cmd_timeout_ means stop.  Without this the
+        //    chassis would keep the last speed until something sends a zero.
+        if (have_cmd_ && (this->now() - last_cmd_).seconds() > cmd_timeout_) {
+            if (l_rpm_ != 0 || r_rpm_ != 0) {
+                RCLCPP_WARN(this->get_logger(),
+                    "no cmd_vel for %.2f s - stopping the chassis", cmd_timeout_);
+            }
+            have_cmd_ = false;
+        }
+        if (!have_cmd_) l_rpm_ = r_rpm_ = 0;
+
         // 1. Send speed command every cycle
         Hostmessage host;
         host.Hleftspeed  = l_rpm_;
@@ -166,13 +246,18 @@ private:
                 RecvMessage recv;
                 parsePacket(buffer, recv);
                 publishAll(recv);
-                updateOdometry(recv);
+                storeFeedback(recv);
                 ++rx_frames_;
             } else {
                 rx_buf_.erase(0, 1);   // false header, slide one byte
             }
         }
         if (rx_buf_.size() > 1024) rx_buf_.clear();   // overflow guard
+
+        // 3. Odometry runs off the timer, not off the frames: the pose keeps
+        //    being published (and still holds a valid odom -> base_link) even
+        //    when a telemetry frame is late or the STM32 stops sending.
+        integrateOdometry();
 
         RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
             "RX frames: %u, buffered bytes: %zu", rx_frames_, rx_buf_.size());
@@ -286,48 +371,138 @@ private:
         wsad_pub_->publish(wsad);
     }
 
-    void updateOdometry(const RecvMessage &recv)
+    // The telemetry frame carries the drives' own rpm, not the command: in
+    // chassis.cpp m_velocty[] is filled from the DDSM115 reply in writeBuffer()
+    // and only the value that comes back is put on the wire to the host.
+    // ID map (Chassis builds its drives as 0x01..0x04):
+    //   0x01 upper-left, 0x02 upper-right, 0x03 lower-left, 0x04 lower-right
+    void storeFeedback(const RecvMessage &recv)
     {
-        // Raw values from STM32 (same mapping as ROS1)
-        double speed_act_upper_left  = recv.Lrightspeed;
-        double speed_act_upper_right = recv.Lleftspeed;
-        double speed_act_lower_left  = recv.Hrightspeed;
-        double speed_act_lower_right = recv.Hleftspeed;
+        const double rpm_ul = recv.Hleftspeed;    // 0x01
+        const double rpm_ur = recv.Hrightspeed;   // 0x02
+        const double rpm_ll = recv.Lleftspeed;    // 0x03
+        const double rpm_lr = recv.Lrightspeed;   // 0x04
 
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500,
-            "Raw speeds: UL=%.1f UR=%.1f LL=%.1f LR=%.1f",
-            speed_act_upper_left, speed_act_upper_right,
-            speed_act_lower_left, speed_act_lower_right);
+        // A false 0xAA in the stream can pass the 8 bit sum check and carry any
+        // int16 at all.  A DDSM115 cannot turn faster than kMaxRpm; anything
+        // above that would teleport the pose, so drop the sample and leave the
+        // previous one (and its timestamp) alone.
+        if (std::abs(rpm_ul) > kMaxRpm || std::abs(rpm_ur) > kMaxRpm ||
+            std::abs(rpm_ll) > kMaxRpm || std::abs(rpm_lr) > kMaxRpm) {
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                "implausible wheel rpm %+.0f %+.0f %+.0f %+.0f - frame ignored",
+                rpm_ul, rpm_ur, rpm_ll, rpm_lr);
+            return;
+        }
 
-        // Correct signs: forward motion → positive x
-        double speed_act_left  = (speed_act_upper_left  + speed_act_lower_left)  * wheel_cir_ / 2.0;
-        double speed_act_right = -1.0 * (speed_act_upper_right + speed_act_lower_right) * wheel_cir_ / 2.0;
+        rpm_ul_ = rpm_ul;
+        rpm_ur_ = rpm_ur;
+        rpm_ll_ = rpm_ll;
+        rpm_lr_ = rpm_lr;
+        // Sticky: once the bus has answered with a real speed we trust it and
+        // "auto" stops falling back to cmd_vel for the rest of the run.
+        if (rpm_ul != 0.0 || rpm_ur != 0.0 || rpm_ll != 0.0 || rpm_lr != 0.0) {
+            if (!feedback_seen_) {
+                RCLCPP_INFO(this->get_logger(),
+                    "drive feedback is alive: the motor bus answers, so odometry "
+                    "will integrate the measured wheel speeds");
+            }
+            feedback_seen_ = true;
+        }
 
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500,
-            "Converted: left=%.4f  right=%.4f  wheel_cir=%.6f",
-            speed_act_left, speed_act_right, wheel_cir_);
+        last_frame_ = this->now();
+        have_frame_ = true;
 
-        static rclcpp::Time last_time = this->get_clock()->now();
-        rclcpp::Time current_time = this->get_clock()->now();
+        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+            "wheel rpm: UL=%+.0f UR=%+.0f LL=%+.0f LR=%+.0f", rpm_ul, rpm_ur, rpm_ll, rpm_lr);
+    }
 
-        double dt = (current_time - last_time).seconds();
-        last_time = current_time;
+    void integrateOdometry()
+    {
+        const rclcpp::Time now = this->now();
 
-        double dxy = (speed_act_left + speed_act_right) * dt / 2.0;
-        // Match ROS1: no extra * 0.5
-        double dth = ((speed_act_right - speed_act_left) * dt) / Track_;
+        double dt = have_last_odom_ ? (now - last_odom_).seconds() : 0.0;
+        last_odom_ = now;
+        have_last_odom_ = true;
+        // A stalled thread or a clock step must not integrate one huge step.
+        if (dt <= 0.0 || dt > 0.5) dt = 1.0 / loop_hz_;
 
-        double dx = std::cos(dth) * dxy;
-        double dy = std::sin(dth) * dxy;
+        const double age = have_frame_ ? (now - last_frame_).seconds() : 1e9;
+        if (!have_frame_) {
+            RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "no telemetry frame received yet on %s - the STM32 is not sending "
+                "0xAA frames (wrong port, wrong baud, or the board is not running). "
+                "Odometry cannot move.", port_.c_str());
+        } else if (age > feedback_timeout_) {
+            RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                "no telemetry frame for %.1f s on %s - the STM32 stopped sending 0xAA "
+                "frames. Odometry cannot move.", age, port_.c_str());
+        }
 
-        x_pos_ += (std::cos(theta_) * dx - std::sin(theta_) * dy) * odom_linear_scale;
-        y_pos_ += (std::sin(theta_) * dx + std::cos(theta_) * dy) * odom_linear_scale;
-        theta_ += dth;
-        theta_ = std::atan2(std::sin(theta_), std::cos(theta_));
+        // Two motors per side.  The right-hand pair is mounted mirrored: the
+        // forward command reaches it as -r_rpm_ (cmdCallback) and the drives
+        // report their own rpm in that same negative sense, so it is negated
+        // once below, exactly as robot_interface_node_r2 did.
+        double rpm_left  = (rpm_ul_ + rpm_ll_) / 2.0;
+        double rpm_right = (rpm_ur_ + rpm_lr_) / 2.0;
 
-        // TF
+        const bool cmd_moves = (std::abs(l_rpm_) + std::abs(r_rpm_)) > kRpmEps;
+        const bool fb_moves  = (std::abs(rpm_left) + std::abs(rpm_right)) > kRpmEps;
+        // Resolve the source for this step.  "auto" only falls back when the
+        // drives are being commanded and the bus still answers 0 rpm - i.e. the
+        // telemetry link works but the RS-485 return path does not.
+        const bool open_loop = (odom_source_ == "cmd_vel") || odom_from_cmd_vel_ ||
+                               (odom_source_ == "auto" && !feedback_seen_);
+
+        if (!have_frame_ || age > feedback_timeout_) {
+            rpm_left = rpm_right = 0.0;          // nothing reported: stand still
+        } else if (cmd_moves && !fb_moves) {
+            // The drives are told to turn but all four answer 0 rpm.  A DDSM115
+            // always replies to a 0x64 frame, so this means the feedback path is
+            // dead (RS-485 RO not reaching PA3) and no wheel rpm ever arrives.
+            if (open_loop) {
+                rpm_left  =  l_rpm_;
+                rpm_right = -r_rpm_;             // the sign the drives would report
+                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                    "all four drives report 0 rpm while cmd_vel is non-zero: the "
+                    "RS-485 return path is dead (RO -> PA3), so the pose is being "
+                    "integrated OPEN-LOOP from cmd_vel. Distance will be close but "
+                    "not exact until the wheel feedback works.");
+            } else {
+                RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 3000,
+                    "cmd_vel asks for %+d/%+d rpm but all four drives report 0 rpm: "
+                    "drive feedback is dead, odometry cannot integrate and the pose will "
+                    "stay put in RViz. Fix RS-485 RO -> PA3, or run with "
+                    "odom_source:=auto to integrate cmd_vel instead.",
+                    static_cast<int>(l_rpm_), static_cast<int>(r_rpm_));
+            }
+        }
+
+        const double speed_act_left  =  rpm_left  * wheel_cir_;
+        const double speed_act_right = -rpm_right * wheel_cir_;   // mirrored side
+        const double v_body = (speed_act_left + speed_act_right) / 2.0;   // m/s, forward +
+
+        // base_link is published at theta_ + yaw_offset_rad_, so its +x axis may
+        // point along the robot's rear (the 180 deg default); travel then
+        // integrates in the opposite direction to stay consistent with it.
+        const double dxy = body_flip_ * v_body * dt * odom_linear_scale;
+        const double dth = ((speed_act_right - speed_act_left) * dt * turn_scale_) / Track_;
+
+        // Integrate along the mid-heading of the step: using the end heading (as
+        // the old code did) curls a straight drive into a slow arc.
+        const double theta_mid = theta_ + 0.5 * dth;
+        x_pos_ += dxy * std::cos(theta_mid);
+        y_pos_ += dxy * std::sin(theta_mid);
+        theta_  = std::atan2(std::sin(theta_ + dth), std::cos(theta_ + dth));
+
+        publishOdometry(now, dxy / dt, dth / dt);
+    }
+
+
+    void publishOdometry(const rclcpp::Time &stamp, double v_base, double w_base)
+    {
         geometry_msgs::msg::TransformStamped t;
-        t.header.stamp = this->now();
+        t.header.stamp = stamp;
         t.header.frame_id = "odom";
         t.child_frame_id  = "base_link";
         t.transform.translation.x = x_pos_;
@@ -335,20 +510,32 @@ private:
         t.transform.translation.z = 0.0;
 
         tf2::Quaternion q;
-        q.setRPY(0, 0, theta_ + M_PI);
+        q.setRPY(0, 0, theta_ + yaw_offset_rad_);
         t.transform.rotation = tf2::toMsg(q);
+
         tf_broadcaster_->sendTransform(t);
 
-        // Odometry
         nav_msgs::msg::Odometry odom;
         odom.header = t.header;
         odom.header.frame_id = "odom";
-        odom.child_frame_id = "base_link";
+        odom.child_frame_id  = "base_link";
         odom.pose.pose.position.x = x_pos_;
         odom.pose.pose.position.y = y_pos_;
         odom.pose.pose.orientation = t.transform.rotation;
-        odom.twist.twist.linear.x  = (speed_act_left + speed_act_right) / 2.0;
-        odom.twist.twist.angular.z = (speed_act_right - speed_act_left) / Track_;
+        // twist lives in base_link, i.e. after the M_PI yaw offset above
+        odom.twist.twist.linear.x  = v_base;
+        odom.twist.twist.angular.z = w_base;
+
+        // AMCL / nav2 / robot_localization all read these.  All-zero covariance
+        // means "perfectly known", which makes the filter treat odometry as
+        // truth and distrust the laser; give it a realistic skid-steer drift.
+        odom.pose.covariance[0]   = 0.02;   // x
+        odom.pose.covariance[7]   = 0.02;   // y
+        odom.pose.covariance[35]  = 0.05;   // yaw
+        odom.twist.covariance[0]  = 0.02;
+        odom.twist.covariance[7]  = 0.02;
+        odom.twist.covariance[35] = 0.05;
+
         odom_pub_->publish(odom);
     }
 
@@ -364,7 +551,28 @@ private:
     uint32_t rx_frames_ = 0;    // valid telemetry frames seen
 
     double fakewheelDia_, fakeTrack_, wheelDia_, Track_, wheel_cir_, odom_linear_scale;
+    double loop_hz_ = 100.0, turn_scale_ = 0.8, feedback_timeout_ = 0.5;
+    double cmd_timeout_ = 0.5;
+    rclcpp::Time last_cmd_{0, 0, RCL_STEADY_TIME};
+    bool   have_cmd_ = false;
+    bool   feedback_seen_ = false;
+    std::string odom_source_ = "auto";
+    double yaw_offset_rad_ = M_PI, body_flip_ = -1.0;
+    bool   odom_from_cmd_vel_ = false;
     int16_t l_rpm_ = 0, r_rpm_ = 0;
+
+    // Newest wheel rpm reported by the STM32 (0x01 / 0x02 / 0x03 / 0x04), the
+    // time it arrived, and the odometry integrator state.
+    double rpm_ul_ = 0.0, rpm_ur_ = 0.0, rpm_ll_ = 0.0, rpm_lr_ = 0.0;
+    bool   have_frame_ = false;
+    rclcpp::Time last_frame_;
+    bool   have_last_odom_ = false;
+    rclcpp::Time last_odom_;
+
+    // Anything above this is not a DDSM115 rpm but a misaligned frame.
+    static constexpr double kMaxRpm = 1000.0;
+    // Below this the wheels count as standing still.
+    static constexpr double kRpmEps = 1.0;
 
     double x_pos_ = 0.0, y_pos_ = 0.0, theta_ = 0.0;
 
